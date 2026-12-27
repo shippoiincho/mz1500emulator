@@ -10,7 +10,7 @@ pico_generate_pio_header(mz1500emulator ${CMAKE_CURRENT_LIST_DIR}/rgb.pio)
 # Make sure TinyUSB can find tusb_config.h
 target_include_directories(mz1500emulator PUBLIC ${CMAKE_CURRENT_LIST_DIR})
 
-target_sources(mz1500emulator PRIVATE mz1500emulator.c Z80.c hid_app.c vga16_graphics.c lfs.c lfs_util.c)
+target_sources(mz1500emulator PRIVATE mz1500emulator.c Z80.c hid_app.c vga16_graphics.c lfs.c lfs_util.c fdc.c)
 
 pico_enable_stdio_usb(mz1500emulator 0)
 pico_enable_stdio_uart(mz1500emulator 1)

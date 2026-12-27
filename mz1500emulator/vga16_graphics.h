@@ -26,8 +26,8 @@
 
 // Give the I/O pins that we're using some names that make sense - usable in main()
 // enum vga_pins {HSYNC=16, VSYNC, LO_GRN, HI_GRN, BLUE_PIN, RED_PIN} ;
+// enum vga_pins {HSYNC=19, VSYNC, BLUE_PIN, RED_PIN, GREEN_PIN, DUMMY_PIN} ;
  enum vga_pins {HSYNC=0, VSYNC, BLUE_PIN, RED_PIN, GREEN_PIN, DUMMY_PIN} ;
-
 
 // We can only produce 16 (4-bit) colors, so let's give them readable names - usable in main()
 enum colors {BLACK, DARK_GREEN, MED_GREEN, GREEN,
@@ -37,6 +37,7 @@ enum colors {BLACK, DARK_GREEN, MED_GREEN, GREEN,
 
 // VGA primitives - usable in main
 void initVGA(void) ;
+
 #if 0
 void drawPixel(short x, short y, char color) ;
 void drawVLine(short x, short y, short h, char color) ;

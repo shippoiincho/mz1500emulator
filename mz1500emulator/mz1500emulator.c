@@ -33,31 +33,26 @@
 #include "mzmisc.h"
 
 #include "lfs.h"
+#include "fdc.h"
 
-//#define USE_NEWMON
-//#define USE_KANJI
-//#define PREBUILD_BINARY
+#define USE_JISHO
 
-#ifndef PREBUILD_BINARY
+// ROM Data                 at
+// ipl.rom  4KiB    0x10030000
+// font.rom 4KiB    0x10034000
+// ext.rom  6KiB    0x10038000
+// kanji.rom 128KiB 0x10040000
+// jisho.rom 256KiB 0x10060000
 
-#ifdef USE_KANJI
-#include "mzkanji.h"
-#endif
+#define ROMBASE 0x10040000u
 
-#ifdef USE_NEWMON
-#include "mznewrom.h"
-#else
-#include "mzrom.h"
-#endif
+uint8_t *mzipl     =(uint8_t *)(ROMBASE-0x10000);
+uint8_t *mzfont    =(uint8_t *)(ROMBASE- 0xc000);
+uint8_t *mzextrom  =(uint8_t *)(ROMBASE- 0x8000);
+uint8_t *mzkanji   =(uint8_t *)(ROMBASE);
+uint8_t *mzjisho   =(uint8_t *)(ROMBASE+0x20000);
 
-#else 
-
-#include "mzrom prebuild.h"
-
-#undef USE_KANJI   // Disable KANJI 
-
-#endif
-
+#define USE_KANJI
 
 // VGAout configuration
 
@@ -76,8 +71,7 @@
 extern unsigned char vga_data_array[];
 volatile uint8_t fbcolor,cursor_x,cursor_y,video_mode;
 
-volatile uint32_t video_hsync,video_vsync,scanline,vsync_scanline;
-volatile uint32_t redraw_command=0;
+volatile uint32_t video_hsync,video_vsync,scanline,vsync_scanline,total_scanline;
 volatile uint32_t scroll_flag=0;
 
 struct repeating_timer timer,timer2;
@@ -96,6 +90,7 @@ uint8_t mainram[0x10000];
 uint8_t vram[0x1000];
 uint8_t pcg[0x6000];
 uint8_t pcg700[0x800];
+uint8_t cgram[0x1000];
 
 uint8_t ioport[0x100];
 uint8_t memioport[0x100];
@@ -105,7 +100,9 @@ uint8_t ramfile[0x10000];
 uint32_t rombank=0;
 uint32_t vrambank=0;
 uint32_t pcgbank=0;
-uint8_t pcg700ctrl=0;
+volatile uint8_t pcg700_control,pcg700_data;
+volatile uint32_t pcg700_ptr=0;
+volatile uint32_t vram_access;
 
 #ifdef USE_KANJI
 uint32_t kanji_ptr=0;
@@ -136,12 +133,16 @@ volatile uint32_t piob_enable_irq=1;
 uint32_t pioa_next_mask,pioa_next_iocontrol;
 uint32_t piob_next_mask,piob_next_iocontrol;
 uint32_t pio_irq_processing=0;
+volatile uint8_t pioa_data;
 
 volatile uint32_t tempo_timer=0;
 volatile uint32_t cursor_timer=0;
 
 uint8_t palette[8];
 uint8_t color_palette[0x80];
+uint8_t menuram[0x1000];
+
+uint32_t renderbuffer[80];
 
 volatile uint8_t keypressed=0;  //last pressed usbkeycode
 
@@ -181,6 +182,7 @@ const uint16_t psg_volume[] = { 0xFF,0xCB,0xA1,0x80,0x66,0x51,0x40,0x33,0x28,0x2
 
 #define SAMPLING_FREQ 48000
 //#define SAMPLING_FREQ 22050
+//#define SAMPLING_FREQ 31500
 #define TIME_UNIT 100000000                           // Oscillator calculation resolution = 10nsec
 #define SAMPLING_INTERVAL (TIME_UNIT/SAMPLING_FREQ) 
 
@@ -241,13 +243,17 @@ const uint8_t qd_header[]={0xa5,0x00,0x00,0x00,0x16};
 
 // Define the flash sizes
 // This is setup to read a block of the flash from the end 
+
 #define BLOCK_SIZE_BYTES (FLASH_SECTOR_SIZE)
 // for 1M flash pico
 //#define HW_FLASH_STORAGE_BASE   (1024*1024 - HW_FLASH_STORAGE_BYTES) 
 //#define HW_FLASH_STORAGE_BYTES  (512 * 1024)
 // for 2M flash
-// #define HW_FLASH_STORAGE_BYTES  (1024 * 1024)
+#ifdef USE_JISHO
+#define HW_FLASH_STORAGE_BYTES  ((1536-128) * 1024)         // Use with JISHO ROM
+#else
 #define HW_FLASH_STORAGE_BYTES  (1536 * 1024)
+#endif
 #define HW_FLASH_STORAGE_BASE   (PICO_FLASH_SIZE_BYTES - HW_FLASH_STORAGE_BYTES) 
 // for 16M flash
 //#define HW_FLASH_STORAGE_BYTES  (15872 * 1024)
@@ -265,14 +271,288 @@ volatile uint32_t save_enabled=0;
 
 unsigned char filename[16];
 unsigned char tape_filename[16];
+unsigned char fd1_filename[16];
+unsigned char fd2_filename[16];
 
-static void draw_framebuffer(uint16_t);
 static inline unsigned char tohex(int);
 static inline unsigned char fromhex(int);
 static inline void video_print(uint8_t *);
 uint8_t fdc_find_sector(void);
 
+void __not_in_flash_func(draw_framebuffer)(uint32_t scan,uint32_t half);
+void __not_in_flash_func(draw_framebuffer_menu)(uint32_t scan);
+//bool __not_in_flash_func(sound_handler)(void);
 
+// *REAL* H-Sync for emulation
+void __not_in_flash_func(hsync_handler)(void) {
+
+    uint32_t vramindex;
+    uint32_t tmsscan;
+    uint8_t bgcolor;
+
+    pio_interrupt_clear(pio0, 0);
+
+//    sound_handler();
+
+    if((scanline!=0)&&(gpio_get(VSYNC)==0)) { // VSYNC
+        scanline=0;
+        video_vsync=1;
+    } else {
+        scanline++;
+    }
+
+    if((scanline%2)==0) {
+        video_hsync=1;
+        total_scanline++;
+
+        // VDP Draw on HSYNC
+
+        // VGA Active starts scanline 35
+        //          Active scanline 78(0) to 477(199)
+
+        if((scanline>=73)&&(scanline<=(472))) {
+//        if((scanline>=81)&&(scanline<=480)) {
+
+            tmsscan=(scanline-73)/2;
+//            tmsscan=(scanline-81)/2;
+            vramindex=(tmsscan%4)*320;
+
+            if(menumode) {
+                draw_framebuffer_menu(tmsscan);
+                memcpy(vga_data_array + vramindex ,renderbuffer,320);
+            } else {
+                draw_framebuffer(tmsscan,0);
+            }      
+        }
+
+        // Tempo 555 32Hz
+
+        if((total_scanline%246)==0) {     
+            if(tempo_timer) {
+                tempo_timer=0;
+            } else {
+                tempo_timer=1;
+            }
+        }
+
+        // cursor 555 1.5Hz
+
+        if((total_scanline%5249)==0) {
+            if(cursor_timer) {
+                cursor_timer=0;
+            } else {
+                cursor_timer=1;
+            }
+        }
+
+    } else {
+
+        if((scanline>=74)&&(scanline<=(473))) {
+//        if((scanline>=81)&&(scanline<=480)) {
+
+            tmsscan=(scanline-74)/2;
+//            tmsscan=(scanline-81)/2;
+            vramindex=(tmsscan%4)*320;
+
+            if(menumode==0) {
+                draw_framebuffer(tmsscan,1);
+                memcpy(vga_data_array + vramindex ,renderbuffer,320);
+            }
+      
+        }
+
+    }
+
+    // run i8253 channel 1/2
+    // Channel 1 15.75kHz (mode 2)
+    // Channel 2 (mode 0)
+
+    if((scanline%2)==0) {
+        if((i8253_access[1]<2)&&(i8253_preload[1]!=0)) {
+            if(i8253_counter[1]>1) {
+                i8253_counter[1]--;
+                if (i8253_counter[1]==1) {
+                    if((i8253_access[2]<2)&&(i8253_preload[2]!=0)){
+                        if(i8253_pending[2]) {
+                            i8253_pending[2]=0;
+                        } else {
+                            if (i8253_counter[2]>1) {
+                                i8253_counter[2]--;
+                                
+                                pioa_data&=0xd0;
+
+                            } else {
+//                            i8253_counter[2]=i8253_preload[2];
+                              i8253_counter[2]=65535;
+                                // Timer Interrupt
+                                // Check mask
+                                if(memioport[2]&0x4) { 
+                                    i8253_enable_irq=2;
+                                }
+                                if((pioa[2]&0x80)&&((pioa[3]&0x20)==0)) { 
+                                    pioa_enable_irq=1;
+
+                                    pioa_data|=0x20;
+//                                    ioport[0xfe]|=0x20;
+                                }
+                            }
+                        } 
+                    }
+                }
+            } else {
+                i8253_counter[1]=i8253_preload[1];
+            }
+        }
+    }
+
+//        sound_handler();
+
+    return;
+
+}
+
+// BEEP and PSG emulation(nise)
+bool __not_in_flash_func(sound_handler)(struct repeating_timer *t) {
+//bool __not_in_flash_func(sound_handler)(void) {
+
+    uint16_t timer_diffs;
+    uint32_t pon_count;
+    uint16_t master_volume;
+    uint32_t beep_on,beep_volume;
+    uint8_t tone_output[3 * PSG_NUMBERS], noise_output[3 * PSG_NUMBERS];
+
+    pwm_set_chan_level(pwm_slice_num,PWM_CHAN_A,psg_master_volume);    
+
+    // BEEP
+    // i8253 timer 0
+
+    beep_on=0;
+
+    if(memioport[8]&1) {  // i8253 GATE#0 enable
+
+        timer_diffs= I8253CLOCK / SAMPLING_FREQ;
+
+        if(timer_diffs<i8253_counter[0]){
+            i8253_counter[0]-=timer_diffs;
+
+            if(memioport[2]&1) {  // Beep flag
+
+                beep_on=1;
+
+                if((i8253[0]&0xe)==6) {  // Mode 3
+
+                    if(i8253_counter[0]>(i8253_preload[0]/2)) {
+                        beep_volume=255;
+                    } else {
+                        beep_volume=0;
+                    }
+                } else if((i8253[0]&0xe)==0){ // mode 0                    
+                    beep_volume=0;
+                } else if((i8253[0]&0xe)==0xa){ // mode 5                    
+                    beep_volume=255;
+                }
+            } else {
+                beep_on=0;
+            }
+
+            pioa_data&=0xe0;
+
+        } else {
+            i8253_counter[0]=i8253_counter[0]+(i8253_preload[0]-timer_diffs);
+
+            // interrupt via Z80PIO
+
+                if((pioa[2]&0x80)&&((pioa[3]&0x10)==0)) {
+                        pioa_enable_irq=1;
+                        pioa_data|=0x10;
+//                        ioport[0xfe]|=0x10;
+
+                }
+
+        }
+    } else {
+        if(memioport[2]&1) {
+            beep_on=1; 
+            beep_volume=255;
+        } else {
+            beep_on=0;
+            beep_volume=0;
+        }
+    }
+
+    // PSG
+
+    // Run Noise generator
+
+    for (int i = 0; i < PSG_NUMBERS; i++) {
+
+        psg_noise_counter[i] += SAMPLING_INTERVAL;
+        if (psg_noise_counter[i] > psg_noise_interval[i]) {
+            psg_noise_seed[i] = (psg_noise_seed[i] >> 1)
+                    | (((psg_noise_seed[i] << 14) ^ (psg_noise_seed[i] << 16))
+                            & 0x10000);
+            psg_noise_output[i] = psg_noise_seed[i] & 1;
+            psg_noise_counter[i] -= psg_noise_interval[i];
+        }
+
+    }
+
+    // Run Oscillator
+
+    for (int i = 0; i < 3 * PSG_NUMBERS; i++) {
+        pon_count = psg_osc_counter[i] += SAMPLING_INTERVAL;
+        if (pon_count < (psg_osc_interval[i] / 2)) {
+//            tone_output[i] = psg_tone_on[i];
+            tone_output[i] = 1;
+        } else if (pon_count > psg_osc_interval[i]) {
+            psg_osc_counter[i] -= psg_osc_interval[i];
+//            tone_output[i] = psg_tone_on[i];
+            tone_output[i] = 1;
+        } else {
+            tone_output[i] = 0;
+        }
+    }
+
+    // Mixer
+
+    master_volume = 0;
+    psg_note_count=0;
+
+    for (int i = 0; i < PSG_NUMBERS; i++) {
+        for (int j = 0; j < 3; j++) {
+            if(tone_output[j+i*3]) {
+                master_volume+=psg_volume[psg_register[j*2+i*8+1]];
+//                master_volume+=psg_volume[32];
+            } 
+        }
+        if(psg_noise_output[i]) {
+            master_volume+=psg_volume[psg_register[7+i*8]];
+        }
+    }
+
+    // count enable channels
+
+    for (int i = 0; i < PSG_NUMBERS; i++) {
+        for (int j = 0; j < 4; j++) {
+            if(psg_register[j*2+i*8+1]!=0xf) {
+                    psg_note_count++;
+            }            
+        }
+    }
+
+    if(beep_on) {
+        psg_note_count++;
+        master_volume+=beep_volume;
+    }
+
+//    psg_master_volume = master_volume / (3 * PSG_NUMBERS);
+    psg_master_volume = master_volume / psg_note_count;
+
+
+    return true;
+}
+
+#if 0
 // Virtual H-Sync for emulation
 bool __not_in_flash_func(hsync_handler)(struct repeating_timer *t) {
 
@@ -342,9 +622,12 @@ bool __not_in_flash_func(hsync_handler)(struct repeating_timer *t) {
     return true;
 
 }
+#endif
 
+#if 0
 // BEEP and PSG emulation
-bool __not_in_flash_func(sound_handler)(struct repeating_timer *t) {
+//bool __not_in_flash_func(sound_handler)(struct repeating_timer *t) {
+bool __not_in_flash_func(sound_handler)(void) {
 
     uint16_t timer_diffs;
     uint32_t pon_count;
@@ -482,6 +765,7 @@ bool __not_in_flash_func(sound_handler)(struct repeating_timer *t) {
 
     return true;
 }
+#endif 
 
 // PSG virtual registers
 // 0: CH0 Freq
@@ -1491,15 +1775,14 @@ uint8_t qd_read() {
 
 }
 
-
 static inline void video_cls() {
-    memset(vga_data_array, 0x0, (320*400/2));
+        memset(menuram,0,0x1000);
 }
 
 static inline void video_scroll() {
 
-    memmove(vga_data_array, vga_data_array + VGA_PIXELS_X/2*16, (320*384/2));
-    memset(vga_data_array + (320*384/2), 0, VGA_PIXELS_X/2*16);
+//    memmove(vga_data_array, vga_data_array + VGA_PIXELS_X*10, (VGA_PIXELS_X*(VGA_PIXELS_X-10)));
+//    memset(vga_data_array + (VGA_CHARS_X*(VGA_PIXELS_X-10)), 0, VGA_PIXELS_X*10);
 
 }
 
@@ -1507,39 +1790,15 @@ static inline void video_print(uint8_t *string) {
 
     int len;
     uint8_t fdata;
+    uint32_t vramindex;
 
     len = strlen(string);
 
     for (int i = 0; i < len; i++) {
 
-        for(int slice=0;slice<16;slice++) {
-
-            uint8_t ch=string[i];
-
-
-            fdata=mzfont[(mzdisplay[ch]*8+(slice>>1))];
-
-            uint32_t vramindex=cursor_x*4+VGA_PIXELS_X*(cursor_y*16+slice)/2;
-
-            for(int slice_x=0;slice_x<4;slice_x++){
-
-                if(fdata&0x40) {
-                    vga_data_array[vramindex+slice_x]=(fbcolor&7)<<4;
-                } else {
-                    vga_data_array[vramindex+slice_x]=fbcolor&0x70;  
-                }
-
-                  if(fdata&0x80) {
-                    vga_data_array[vramindex+slice_x]+=fbcolor&7;
-                } else {
-                    vga_data_array[vramindex+slice_x]+=(fbcolor&0x70)>>4;  
-                }              
-
-                fdata<<=2;
-
-            }
-
-        }
+        uint8_t ch=string[i];
+        menuram[cursor_x+cursor_y*VGA_CHARS_X]=mzdisplay[ch];
+        menuram[cursor_x+cursor_y*VGA_CHARS_X+0x800]=fbcolor;
 
         cursor_x++;
         if (cursor_x >= VGA_CHARS_X) {
@@ -1783,306 +2042,166 @@ int enter_filename() {
 
 }
 
+// VGA Out
 
-static void draw_framebuffer(uint16_t addr){
+void __not_in_flash_func(draw_framebuffer)(uint32_t scan,uint32_t half) {
 
-    uint32_t slice_x,slice_y;
-    uint16_t offset;
-    uint32_t vramindex;
-    uint32_t ch,color,bitdata;
-    uint32_t bitdataw,bitmaskw;
-    uint32_t pcgch;
-    uint32_t pcgbw,pcgrw,pcggw,pcgmaskw,pcgw,mixmaskw;
-    uint32_t pcgenable;
+    uint8_t scanx,scany,scanyy;
+    uint8_t ch,color,font,pcgfontb,pcgfontr,pcgfontg,fgcolor,bgcolor;
+    uint16_t pcgch;
+    uint32_t offset;
+    uint8_t scan_buffer[8];
 
     union bytemember {
          uint32_t w;
          uint8_t b[4];
     };
 
-    union bytemember bitw,bitc;
+    union bytemember bitf1,bitf2,bitb1,bitb2,bitp1,bitp2;
 
- //   printf("[FB:%x]",addr);
+    scany=scan/8;
+    scanyy=scan%8;
+    offset=scany*40;
 
-    uint32_t *vramptr=(uint32_t *)vga_data_array;
+    if(half) offset+=20;
 
-    addr&=0x3ff;
+//    for(scanx=0;scanx<40;scanx++) {
+    for(scanx=0;scanx<20;scanx++) {
 
-    if(addr>=1000) return;
+        // Charactor data
+        ch=vram[offset];
+        color=vram[offset+0x800];
 
-    slice_x=addr%40;
-    slice_y=addr/40;
-
-    ch=vram[addr];
-    color=vram[addr+0x800];
-
-    if((ioport[0xf0]&1)&&(vram[addr+0xc00]&8)) {
-        pcgenable=1;
-    } else {
-        pcgenable=0;
-    }
-
-//   printf("[%d:%d:%02x:%02x:%04x]",slice_x,slice_y,ch,color,addr);
-
-    for(uint32_t slice_yy=0;slice_yy<8;slice_yy++) {
-
-        if(pcg700ctrl&0x80) { // PCG700 enable
-            if(ch>=0x80) {
-                if(color&0x80) {
-                    bitdata=pcg700[(ch&0x7f)*8+slice_yy+0x400];
-                } else {
-                    bitdata=pcg700[(ch&0x7f)*8+slice_yy];
-                }                    
+        if(((pcg700_control&8)==0)&&(ch>0x7f)) {
+            if(color&0x80) {
+                font=pcg700[(ch&0x7f)*8+scanyy+0x400];
             } else {
-                if(color&0x80) {
-                    bitdata=mzfont[ch*8+slice_yy+0x800];
-                } else {
-                    bitdata=mzfont[ch*8+slice_yy];
-                }
+                font=pcg700[(ch&0x7f)*8+scanyy];
             }
-
-
         } else {
             if(color&0x80) {
-                bitdata=mzfont[ch*8+slice_yy+0x800];
+                font=cgram[ch*8+scanyy+0x800];
             } else {
-                bitdata=mzfont[ch*8+slice_yy];
+                font=cgram[ch*8+scanyy];
             }
         }
 
-        bitdataw=bitexpand80[bitdata*2];
-        bitmaskw=bitexpand80[bitdata*2+1];
+        fgcolor=(color&0x70)>>4;
+        bgcolor=color&7;
 
-        if(pcgenable) { 
+        bitf1.w=bitexpand[font*4  ]*fgcolor;
+        bitf2.w=bitexpand[font*4+1]*fgcolor;
 
-            pcgch=vram[addr+0x400]+((vram[addr+0xc00]&0xc0)<<2);
+        bitb1.w=bitexpand[font*4+2]*bgcolor;
+        bitb2.w=bitexpand[font*4+3]*bgcolor;
 
-// printf("[%d:%d:%02x:%02x:%04x:%03x]",slice_x,slice_y,ch,color,addr,pcgch);
+        // PCG data
+        if((ioport[0xf0]&1) && (vram[offset+0xc00]&8)) {
 
-            pcgbw=bitexpand80[pcg[pcgch*8+slice_yy]*2];
-            pcgmaskw=bitexpand80[pcg[pcgch*8+slice_yy]*2+1];
+            pcgch=vram[offset+0x400]+((uint16_t)vram[offset+0xc00]&0xc0)*4;
 
-            pcgrw=bitexpand80[pcg[pcgch*8+slice_yy+0x2000]*2];
-            pcgmaskw&=bitexpand80[pcg[pcgch*8+slice_yy+0x2000]*2+1];
+            pcgfontb=pcg[pcgch*8+scanyy];
+            pcgfontr=pcg[pcgch*8+scanyy+0x2000];
+            pcgfontg=pcg[pcgch*8+scanyy+0x4000];
 
-            pcggw=bitexpand80[pcg[pcgch*8+slice_yy+0x4000]*2];
-            pcgmaskw&=bitexpand80[pcg[pcgch*8+slice_yy+0x4000]*2+1];
-
-            pcgw=pcgbw+pcgrw*2+pcggw*4;
-
-            if(ioport[0xf0]&2) { // PCG>TEXT
-
-                mixmaskw=pcgmaskw*0xf;
-                bitdataw*=(color&0x70)>>4;
-                bitdataw = (bitdataw & mixmaskw) | pcgw;
-
-                bitmaskw&=pcgmaskw;
-                mixmaskw=bitmaskw*0xf;
-
-                bitmaskw*=(color&7);
-                bitdataw = (bitdataw & ~mixmaskw) | bitmaskw;
-
-            } else { // TEXT>PCG
-
-                mixmaskw=bitmaskw*0xf;
-                bitdataw*=(color&0x70)>>4;
-                bitdataw = (pcgw & mixmaskw) | bitdataw;
-
-                bitmaskw&=pcgmaskw;
-
-                mixmaskw=bitmaskw*0xf;
-
-                bitmaskw*=(color&7);
-                bitdataw = (bitdataw & ~mixmaskw) | bitmaskw;
-
-            }
-
+            bitp1.w=bitexpand[pcgfontb*4  ]+bitexpand[pcgfontr*4  ]*2+bitexpand[pcgfontg*4  ]*4;
+            bitp2.w=bitexpand[pcgfontb*4+1]+bitexpand[pcgfontr*4+1]*2+bitexpand[pcgfontg*4+1]*4;
 
         } else {
-
-            bitdataw*=(color&0x70)>>4;
-            bitmaskw*=(color&7);
-
+            bitp1.w=0;
+            bitp2.w=0;
+        }
+      
+        // Merge
+        if(ioport[0xf0]&2) {
+            // PCG > TEXT
+            for(int i=0;i<4;i++) {
+                if(bitp1.b[i]!=0) {
+                    scan_buffer[i+4]=bitp1.b[i];
+                } else {
+                    scan_buffer[i+4]=bitf1.b[i]+bitb1.b[i];
+                }
+                if(bitp2.b[i]!=0) {
+                    scan_buffer[i]=bitp2.b[i];
+                } else {
+                    scan_buffer[i]=bitf2.b[i]+bitb2.b[i];
+                }                        
+            }
+        } else {
+            // TEXT > PCG
+            for(int i=0;i<4;i++) {
+                if(bitf1.b[i]!=0) {
+                    scan_buffer[i+4]=bitf1.b[i];
+                } else if(bitp1.b[i]!=0) {
+                    scan_buffer[i+4]=bitp1.b[i];
+                } else {
+                    scan_buffer[i+4]=bitb1.b[i];
+                }
+                if(bitf2.b[i]!=0) {
+                    scan_buffer[i]=bitf2.b[i];
+                } else if(bitp2.b[i]!=0) {
+                    scan_buffer[i]=bitp2.b[i];
+                } else {
+                    scan_buffer[i]=bitb2.b[i];
+                }
+            }
         }
 
-        // color palette
+    // Color pallet
 
-        bitw.w=bitdataw+bitmaskw;
+        for(int i=0;i<8;i++) {
+            scan_buffer[i]=palette[scan_buffer[i]];
+        }
 
-        bitc.b[0]=color_palette[bitw.b[0]];
-        bitc.b[1]=color_palette[bitw.b[1]];
-        bitc.b[2]=color_palette[bitw.b[2]];
-        bitc.b[3]=color_palette[bitw.b[3]];
+        memcpy(renderbuffer + scanx *2 + half * 40 ,scan_buffer,8);
 
-        vramindex=slice_x+(slice_y*16+slice_yy*2)*40;
+//        for(int i=0;i<8;i++) {
+//                      scandata[scanx*8+i]=palette[scan_buffer[i]];     
+//        }
 
-//        *(vramptr+vramindex) = bitdataw+bitmaskw;
-//        *(vramptr+vramindex+VGA_PIXELS_X/8) =  bitdataw+bitmaskw;
-
-        *(vramptr+vramindex) = bitc.w;
-        *(vramptr+vramindex+VGA_PIXELS_X/8) =  bitc.w;
+        offset++;
 
     }
 
+    return;
+
+}
+
+// MENU mode
+// output to render buffer
+void __not_in_flash_func(draw_framebuffer_menu)(uint32_t line) {
+
+    uint32_t scany,scanyy;
+    uint32_t fontw1,fontw2;
+    uint16_t attribute,vramaddr,ch;
+    uint8_t screenwidth,scanx,bgcolor,fontdata,fgcolor;
+
+    scany=line/8;
+    scanyy=line%8;
+
+    vramaddr=scany*VGA_CHARS_X;
+
+    // check cursor position
+
+    for(int i=0;i<VGA_CHARS_X;i++) {
+
+        attribute=menuram[vramaddr+0x800];
+        ch=menuram[vramaddr++];
+
+        bgcolor=(attribute&0xf0)>>4;
+        fgcolor=attribute&0xf;
+
+        fontdata=cgram[ch*8+scanyy];
+            
+        fontw1=bitexpand[fontdata*4]  *fgcolor+bitexpand[fontdata*4+2]*bgcolor;
+        fontw2=bitexpand[fontdata*4+1]*fgcolor+bitexpand[fontdata*4+3]*bgcolor;
+        renderbuffer[i*2+1]=fontw1;
+        renderbuffer[i*2  ]=fontw2;
+
+    }
 }
 
 #if 0
-static void draw_framebuffer_slice(uint16_t addr,uint8_t slice_yy){
-
-    uint32_t slice_x,slice_y;
-    uint16_t offset;
-    uint32_t vramindex;
-    uint32_t ch,color,bitdata;
-    uint32_t bitdataw,bitmaskw;
-    uint32_t pcgch;
-    uint32_t pcgbw,pcgrw,pcggw,pcgmaskw,pcgw,mixmaskw;
-    uint32_t pcgenable;
-
-    union bytemember {
-         uint32_t w;
-         uint8_t b[4];
-    };
-
-    union bytemember bitw,bitc;
-
- //   printf("[FB:%x]",addr);
-
-    uint32_t *vramptr=(uint32_t *)vga_data_array;
-
-    addr&=0x3ff;
-
-    if(addr>=1000) return;
-
-    slice_x=addr%40;
-    slice_y=addr/40;
-
-    ch=vram[addr];
-    color=vram[addr+0x800];
-
-    if((ioport[0xf0]&1)&&(vram[addr+0xc00]&8)) {
-        pcgenable=1;
-    } else {
-        pcgenable=0;
-    }
-
-//   printf("[%d:%d:%02x:%02x:%04x]",slice_x,slice_y,ch,color,addr);
-
-//    for(uint32_t slice_yy=0;slice_yy<8;slice_yy++) {
-
-        if(color&0x80) {
-            bitdata=mzfont[ch*8+slice_yy+0x800];
-        } else {
-            bitdata=mzfont[ch*8+slice_yy];
-        }
-
-        bitdataw=bitexpand80[bitdata*2];
-        bitmaskw=bitexpand80[bitdata*2+1];
-
-        if(pcgenable) { 
-
-            pcgch=vram[addr+0x400]+((vram[addr+0xc00]&0xc0)<<2);
-
-// printf("[%d:%d:%02x:%02x:%04x:%03x]",slice_x,slice_y,ch,color,addr,pcgch);
-
-            pcgbw=bitexpand80[pcg[pcgch*8+slice_yy]*2];
-            pcgmaskw=bitexpand80[pcg[pcgch*8+slice_yy]*2+1];
-
-            pcgrw=bitexpand80[pcg[pcgch*8+slice_yy+0x2000]*2];
-            pcgmaskw&=bitexpand80[pcg[pcgch*8+slice_yy+0x2000]*2+1];
-
-            pcggw=bitexpand80[pcg[pcgch*8+slice_yy+0x4000]*2];
-            pcgmaskw&=bitexpand80[pcg[pcgch*8+slice_yy+0x4000]*2+1];
-
-            pcgw=pcgbw+pcgrw*2+pcggw*4;
-
-            if(ioport[0xf0]&2) { // PCG>TEXT
-
-                mixmaskw=pcgmaskw*0xf;
-                bitdataw*=(color&0x70)>>4;
-                bitdataw = (bitdataw & mixmaskw) | pcgw;
-
-                bitmaskw&=pcgmaskw;
-                mixmaskw=bitmaskw*0xf;
-
-                bitmaskw*=(color&7);
-                bitdataw = (bitdataw & ~mixmaskw) | bitmaskw;
-
-            } else { // TEXT>PCG
-
-                mixmaskw=bitmaskw*0xf;
-                bitdataw*=(color&0x70)>>4;
-                bitdataw = (pcgw & mixmaskw) | bitdataw;
-
-                bitmaskw&=pcgmaskw;
-
-                mixmaskw=bitmaskw*0xf;
-
-                bitmaskw*=(color&7);
-                bitdataw = (bitdataw & ~mixmaskw) | bitmaskw;
-
-            }
-
-
-        } else {
-
-            bitdataw*=(color&0x70)>>4;
-            bitmaskw*=(color&7);
-
-        }
-
-        // color palette
-
-        bitw.w=bitdataw+bitmaskw;
-
-        bitc.b[0]=color_palette[bitw.b[0]];
-        bitc.b[1]=color_palette[bitw.b[1]];
-        bitc.b[2]=color_palette[bitw.b[2]];
-        bitc.b[3]=color_palette[bitw.b[3]];
-
-        vramindex=slice_x+(slice_y*16+slice_yy*2)*40;
-
-//        *(vramptr+vramindex) = bitdataw+bitmaskw;
-//        *(vramptr+vramindex+VGA_PIXELS_X/8) =  bitdataw+bitmaskw;
-
-        *(vramptr+vramindex) = bitc.w;
-        *(vramptr+vramindex+VGA_PIXELS_X/8) =  bitc.w;
-
-//    }
-
-}
-#endif
-
-static inline void redraw(){
-
-    for(int i=0xd000;i<0xd3e8;i++) {
-        draw_framebuffer(i);
-    }
-
-}
-
-//static inline void redraw_pcg(uint16_t pcgno) {
-static inline void redraw_pcg(uint16_t address) {
-
-    uint16_t pcgch,pcgno;
-    uint8_t pcgslice;
-
-    pcgno=address/8;
-    pcgslice=address%8;
-
-    for(int i=0;i<1000;i++) {
-
-        pcgch=vram[i+0x400]+((vram[i+0xc00]&0xc0)<<2);
-
-        if(pcgch==pcgno) {
-//            draw_framebuffer_slice(i+0xd000,pcgslice);
-            draw_framebuffer(i+0xd000);
-        }
-
-    }
-
-}
-
-
  static inline void rebuild_colorpalette(void) {
 
      for(int i=0;i<8;i++) {
@@ -2091,7 +2210,7 @@ static inline void redraw_pcg(uint16_t address) {
          }
      }
  }
-
+#endif
 
 //----------------------------------------------------------------------------------------------
 
@@ -2455,11 +2574,9 @@ static uint8_t mem_read(void *context,uint16_t address)
 
                 }
 
-#ifndef USE_NEWMON
                 if(address>=0xe800) {
                     return mzextrom[address-0xe800];
                 }
-#endif
 
             return 0xff;
 
@@ -2476,6 +2593,8 @@ static void mem_write(void *context,uint16_t address, uint8_t data)
     uint16_t addr,pcgaddr;
     static uint32_t lastclocks;
 
+    vram_access=0;
+
     if((address<0x1000)&&(rombank)) {
         mainram[address]=data;
         return;
@@ -2487,20 +2606,18 @@ static void mem_write(void *context,uint16_t address, uint8_t data)
             b=ioport[0xe5]&3;
             if(address<0xf000) {
                 addr=(address-0xd000)/8;
+                vram_access=1;
                 switch(b) {
                     case 1:
                         pcg[address-0xd000]=data;
-                        redraw_pcg(address-0xd000);
                         break;
 
                     case 2:
                         pcg[(address-0xd000)+0x2000]=data;
-                        redraw_pcg(address-0xd000);
                         break;
 
                     case 3:
                         pcg[(address-0xd000)+0x4000]=data;
-                        redraw_pcg(address-0xd000);
                         break;
 
                     default:
@@ -2517,14 +2634,14 @@ static void mem_write(void *context,uint16_t address, uint8_t data)
         }
 
         if((address>=0xd000)&&(address<0xe000)) {
+            vram_access=1;
             vram[address&0xfff]=data;
-            draw_framebuffer(address);
             return;
         }
 
-        if((address>=0xe000)&&(address<0xe010)) {
+        if((address>=0xe000)&&(address<0xe020)) {
 
-            addr=address&0xf;
+            addr=address&0x1f;
 
                 switch(addr) {
 
@@ -2658,35 +2775,54 @@ static void mem_write(void *context,uint16_t address, uint8_t data)
                             beep_flag=0;
                         }
                         break;
+            
+            // PCG 700
+                    case 0x10:
+                        pcg700_data=data;
+                        break;
+
+                    case 0x11:
+                        pcg700_ptr&=0x700;
+                        pcg700_ptr|=data;
+                        break;
+        
+                    case 0x12:
+
+                        if(pcg700_control&0x10) { // WE: 1 -> 0
+                            if((data&0x10)==0) {
+                                // write operaton
+
+                                if(pcg700_control&0x20) {
+                                    // COPY CGROM
+                                    if(pcg700_ptr<0x400) {
+                                        pcg700[pcg700_ptr]=cgram[pcg700_ptr+0x400];
+                                    } else {
+                                        pcg700[pcg700_ptr]=cgram[pcg700_ptr+0x800];                                
+                                    }
+                                } else {
+                                    pcg700[pcg700_ptr]=pcg700_data;
+                                }
+                            }
+                        } else {    // WE: 0 -> 1
+                            if(data&0x10) {
+                                // set high address
+                                pcg700_ptr&=0xff;
+                                pcg700_ptr|=(data&7)<<8;
+                            }
+                        }
+                        pcg700_control=data;
+                        break;
 
                     default:
-
 
                         break;      
 
                 }
 
-//          PCG-700 control
 
-            if(address==0xe012) {
-                pcg700ctrl=data;
-                if(pcg700ctrl&0x10) {
-                    pcgaddr=(pcg700ctrl&0x7)<<8;
-                    pcgaddr+=memioport[0x11];
-                    if(pcg700ctrl&0x20) { // COPY from CGROM
-                        if(pcgaddr<0x400) {
-                            pcg700[pcgaddr]=mzfont[pcgaddr+0x400];
-                        } else {
-                            pcg700[pcgaddr]=mzfont[pcgaddr+0x800];     
-                        }
-                    } else {
-                        pcg700[pcgaddr]=memioport[0x10];
-                    }
-                }
-            }
 
             memioport[address-0xe000]=data;
-
+            return;
         } 
         
     }
@@ -2707,33 +2843,39 @@ static uint8_t io_read(void *context, uint16_t address)
 #ifdef USE_KANJI
         case 0xb9:
 
-        if(ioport[0xb8]&0x80) { // KANJI ROM
-            b=mzkanji[kanji_ptr++];
-        } else {  // JISHO ROM
-            kanji_addr=(jisho_ptr++)|(ioport[0xb8]&3)<<16;
-            b=mzjisho[kanji_addr];
-        }
-
-        if(ioport[0xb8]&0x40) { // Change Endian
-
-            uint8_t rb=0;
-
-            for(int i=0;i<8;i++) {
-                if(b&(1<<i)){
-                    rb|=(1<<(7-i));
+            if(ioport[0xb8]&0x80) {
+                        // KANJI
+                b=mzkanji[kanji_ptr++];
+                if(ioport[0xb8]&0x40) { // Bit reverse
+                    b=bitreverse[b];           
                 }
-            }   
-            b=rb;
-        }
-
-        return b;
+            } else {
+                b=mzjisho[((ioport[0xb8]&3)<<16)+(jisho_ptr++)];
+                if(ioport[0xb8]&0x40) { // Bit reverse
+                    b=bitreverse[b];           
+                }
+            }
+            return b;
 
 #endif
 
-        case 0xd8: // FDC is absent.
-        case 0xd9:
+         case 0xd8:
+            return ~fdc_read_status();
 
-            return 0xff;
+         case 0xd9:
+             return ~fdc_read_track();
+
+        case 0xda:
+            return ~fdc_read_sector();
+
+        case 0xdb:
+            return ~fdc_read();
+
+        case 0xdc:
+            return fdc_read_control2();
+
+        case 0xdd:
+            return fdc_read_control1();
 
         case 0xea: // RAM FILE
 
@@ -2815,10 +2957,9 @@ static uint8_t io_read(void *context, uint16_t address)
 
             return 0xff;
 
+        case 0xfe: // PIO A data
 
-
-
-
+            return pioa_data;
 
         default:
 
@@ -2843,17 +2984,13 @@ static void io_write(void *context, uint16_t address, uint8_t data)
   switch(addr) {
 
 #ifdef USE_KANJI
-    case 0xb9:  // Set Kanji ptr
 
-    kanji_addr=(address&0xff00)+data;
+    case 0xb9:  // Kanji PTR
+        jisho_ptr=data+(address&0xff00);
+        kanji_ptr=jisho_ptr<<5;
 
-//    printf("[KANJI:%x,%x,%x]",kanji_addr,address,data);
+        return;
 
-    if(ioport[0xb8]&0x80) { // KANJI ROM
-        kanji_ptr=kanji_addr<<5;
-    } else {
-        jisho_ptr=kanji_addr<<5;
-    }
 #endif
 
     // Bank switching
@@ -2904,14 +3041,11 @@ static void io_write(void *context, uint16_t address, uint8_t data)
     case 0xf0: // PCG priotiry
 
         ioport[addr]=data;
-        redraw();
         return;
 
     case 0xf1:  // Color palette
 
         palette[(data&0x70)>>4]=data&7;
-        rebuild_colorpalette();
-        redraw();
         return;
     
     case 0xf2: // PSG1
@@ -3091,6 +3225,37 @@ static void io_write(void *context, uint16_t address, uint8_t data)
                     return;
             }
 
+        case 0xfe: // PIOA data
+
+            pioa_data=data;
+            pioa_data&=0xcf;
+
+            break;
+
+    case 0xd8:
+        fdc_command_write(~data);
+        return;
+
+    case 0xd9:
+        fdc_write_track(~data);
+        return;
+
+    case 0xda:
+        fdc_write_sector(~data);
+        return;
+
+    case 0xdb:
+        fdc_write(~data);
+        return;
+
+    case 0xdc:
+        fdc_write_control2(data);
+        return;
+
+    case 0xdd:
+        fdc_write_control1(data);
+        return;
+
     default:
 
         ioport[addr]=data;
@@ -3145,18 +3310,17 @@ static void reti_callback(void *context) {
 
 void main_core1(void) {
 
-    uint32_t redraw_start,redraw_length;
-
     multicore_lockout_victim_init();
 
-    scanline=0;
+    total_scanline=0;
 
-    // set virtual Hsync timer
-
-    add_repeating_timer_us(63,hsync_handler,NULL  ,&timer);
+    irq_set_exclusive_handler (PIO0_IRQ_0, hsync_handler);
+    irq_set_enabled(PIO0_IRQ_0, true);
+    pio_set_irq0_source_enabled (pio0, pis_interrupt0 , true);
 
     while(1) { // Wait framebuffer redraw command
 
+        tight_loop_contents();
 
     }
 }
@@ -3172,7 +3336,6 @@ int main() {
     set_sys_clock_khz(DOTCLOCK * CLOCKMUL ,true);
 
     stdio_init_all();
-
     uart_init(uart0, 115200);
 
     initVGA();
@@ -3222,6 +3385,8 @@ int main() {
     // irq_set_enabled(UART0_IRQ,true);
     // uart_set_irq_enables(uart0,true,false);
 
+    memcpy(cgram,mzfont,0x1000);
+
     multicore_launch_core1(main_core1);
 
     multicore_lockout_victim_init();
@@ -3239,6 +3404,8 @@ int main() {
        lfs_mount(&lfs,&PICO_FLASH_CFG);
    }
 
+   lfs_handler=lfs;
+
     menumode=1;  // Pause emulator
 
 //  setup emulator 
@@ -3253,8 +3420,9 @@ int main() {
     for(int i=0;i<8;i++) {
         palette[i]=i;
     }
-    rebuild_colorpalette();
- 
+
+    pcg700_control=0xff;
+
     psg_reset(0);
 
     for(int i=0;i<10;i++) {
@@ -3308,6 +3476,9 @@ int main() {
         cpu_cycles += z80_run(&cpu,1);
         cpu_clocks++;
 
+// DEBUG
+
+
         // // Mode 2 Interrupt (MZ-1500)
 
         // if(exec_reti) { // clear irq on Z80PIO/SIO
@@ -3337,7 +3508,6 @@ int main() {
         //     Z80INT(&cpu,siob[2]&0xfe);
         // }
 
-
         // Mode 1 Interrupt (MZ-700)
 
         if(i8253_enable_irq) {
@@ -3347,15 +3517,19 @@ int main() {
         }
 
         // Wait
+        
+        if(cpu_cycles-cpu_hsync>225 ) { // 63us * 3.58MHz 
+             while(video_hsync==0);
+             cpu_hsync=cpu_cycles;
+        }
 
-        // if(cpu_cycles-cpu_hsync>225 ) { // 63us * 3.58MHz 
-        //     while(video_hsync==0);
-        //     cpu_hsync=cpu_cycles;
-        // }
+        if((vram_access)&&(video_hsync==0)&&(video_vsync==0)) {
+            while(video_hsync==0);
+        }
 
         if(video_hsync==1) {
             hsync_wait++;
-            if(hsync_wait>30) {
+            if(hsync_wait>5) {
                 video_hsync=0;
                 hsync_wait=0;
             }
@@ -3364,11 +3538,11 @@ int main() {
         if((video_vsync)==1) { // Timer
             tuh_task();
             video_vsync=2;
-            vsync_scanline=scanline;
+            vsync_scanline=total_scanline;
         }
 
         if(video_vsync==2) {
-            if(scanline>(vsync_scanline+60)) {
+            if(total_scanline>(vsync_scanline+60)) {
                 video_vsync=0;
             }
         }
@@ -3434,30 +3608,53 @@ int main() {
             }
 
             cursor_x=3;
-            cursor_y=13;
+            cursor_y=12;
 
             if(menuitem==3) { fbcolor=0x70; } else { fbcolor=7; } 
-            video_print("DELETE File");
+            if(fd_drive_status[0]==0) {
+                video_print("FD1: empty");
+            } else {
+                sprintf(str,"FD1: %8s",fd1_filename);
+                video_print(str);
+            }
 
+            cursor_x=3;
+            cursor_y=13;
+
+            if(menuitem==4) { fbcolor=0x70; } else { fbcolor=7; } 
+            if(fd_drive_status[1]==0) {
+                video_print("FD2: empty");
+            } else {
+                sprintf(str,"FD2: %8s",fd2_filename);
+                video_print(str);
+            }
+       
             cursor_x=3;
             cursor_y=16;
 
-            if(menuitem==4) { fbcolor=0x70; } else { fbcolor=7; } 
+            if(menuitem==5) { fbcolor=0x70; } else { fbcolor=7; } 
+            video_print("DELETE File");
+
+            cursor_x=3;
+            cursor_y=18;
+
+            if(menuitem==6) { fbcolor=0x70; } else { fbcolor=7; } 
             video_print("Reset");
 
 
             cursor_x=3;
-            cursor_y=17;
+            cursor_y=19;
 
-            if(menuitem==5) { fbcolor=0x70; } else { fbcolor=7; } 
+            if(menuitem==7) { fbcolor=0x70; } else { fbcolor=7; } 
             video_print("PowerCycle");
 
 // TEST
 
-            // cursor_x=3;
-            //  cursor_y=17;
+//            cursor_x=3;
+//            cursor_y=20;
             //      sprintf(str,"%04x %x %04x %04x %x %04x %04x",Z80_PC(cpu),i8253[1],i8253_counter[1],i8253_preload[1],i8253[2],i8253_counter[2],i8253_preload[2]);
-            //      video_print(str);
+//            sprintf(str,"%04x %x %04x %04x %x %04x %04x",Z80_PC(cpu),);
+//            video_print(str);
 
             if(filelist==0) {
                 draw_files(-1,0);
@@ -3477,7 +3674,7 @@ int main() {
 
                 if(keypressed==0x51) { // Down
                     keypressed=0;
-                    if(menuitem<5) menuitem++; 
+                    if(menuitem<7) menuitem++; 
                 }
 
                 if(keypressed==0x28) {  // Enter
@@ -3547,7 +3744,42 @@ int main() {
 
                     }
 
-                    if(menuitem==3) { // Delete
+
+                    if(menuitem==3) {  // FD1
+                        if(fd_drive_status[0]==0) {
+
+                            uint32_t res=file_selector();
+
+                            if(res==0) {
+                                memcpy(fd1_filename,filename,16);
+                                lfs_file_open(&lfs,&fd_drive[0],fd1_filename,LFS_O_RDONLY);
+                                fdc_check(0);
+                            }
+                        } else {
+                            lfs_file_close(&lfs,&fd_drive[0]);
+                            fd_drive_status[0]=0;
+                        }
+                        menuprint=0;
+                    }
+
+                    if(menuitem==4) {  // FD2
+                        if(fd_drive_status[1]==0) {
+
+                            uint32_t res=file_selector();
+
+                            if(res==0) {
+                                memcpy(fd2_filename,filename,16);
+                                lfs_file_open(&lfs,&fd_drive[1],fd2_filename,LFS_O_RDONLY);
+                                fdc_check(1);
+                            }
+                        } else {
+                            lfs_file_close(&lfs,&fd_drive[1]);
+                            fd_drive_status[1]=0;
+                        }
+                        menuprint=0;
+                    }
+
+                    if(menuitem==5) { // Delete
 
                         if((load_enabled==0)&&(save_enabled==0)) {
                             uint32_t res=enter_filename();
@@ -3561,10 +3793,9 @@ int main() {
 
                     }
 
-                    if(menuitem==4) { // Reset
+                    if(menuitem==6) { // Reset
                         menumode=0;
                         menuprint=0;
-                        redraw();
                     
                         psg_reset(0);
 
@@ -3572,14 +3803,13 @@ int main() {
 
                     }
 
-                    if(menuitem==5) { // PowerCycle
+                    if(menuitem==7) { // PowerCycle
                         menumode=0;
                         menuprint=0;
 
                         for(int i=0;i<8;i++) {
                              palette[i]=i;
                         }
-                        rebuild_colorpalette();
 
                         memset(mainram,0,0x10000);
                         memset(vram,0,0x1000);
@@ -3589,15 +3819,22 @@ int main() {
                         vrambank=0;
                         rombank=0;
 
-                        redraw();
+                        pcg700_control=0xff;
 
                         psg_reset(0);
+
+                        for(int i=0x800;i<0xbff;i++){
+                            vram[i]=0x71;
+                        }
+                        memioport[2]=8;
+
+                        qd_motor=0;
+                        qd_ptr=0;
+                        siob[5]=0;
 
                         z80_instant_reset(&cpu);
 
                     }
-
-
 
                 }
 
@@ -3605,7 +3842,6 @@ int main() {
                     keypressed=0;
                     menumode=0;
                     menuprint=0;
-                    redraw();
                 //  break;     // escape from menu
                 }
 
