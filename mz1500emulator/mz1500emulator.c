@@ -96,6 +96,7 @@ uint8_t ioport[0x100];
 uint8_t memioport[0x100];
 
 uint8_t ramfile[0x10000];
+uint8_t mz1r12[0x8000];
 
 uint32_t rombank=0;
 uint32_t vrambank=0;
@@ -109,6 +110,7 @@ uint32_t kanji_ptr=0;
 uint32_t jisho_ptr=0;
 #endif
 uint32_t ramfile_ptr=0;
+uint32_t mz1r12ptr=0;
 
 uint8_t i8253[3];
 uint8_t i8253_access[3];
@@ -1535,7 +1537,7 @@ void qd_check() {
     lfs_file_read(&lfs,&qd_drive,qdftmp,16);
 
     if(memcmp(qdftmp,"-QD format-",11)==0) {
-        qd_type=0;
+        qd_type=0;      
     } else {
         qd_ptr=0;
         qd_numblocks=0;
@@ -1550,7 +1552,6 @@ void qd_check() {
             qd_ptr+=qd_blocksize;
             qd_numblocks+=2;
         }
-
         qd_type=1;
         qd_stage=0;
         qd_count=0;
@@ -1638,7 +1639,6 @@ uint8_t qd_read() {
         } else {
 
             qd_motor=0;
-
             return 0;
         }
 
@@ -1646,7 +1646,6 @@ uint8_t qd_read() {
     } else { // Q20/MZT format
 
         if(qd_motor) {
-
             switch(qd_stage) {
 
                 case 0:   // Preample
@@ -1767,8 +1766,8 @@ uint8_t qd_read() {
                     return 0x16;
             }
 
-        }
-
+        }   
+             
     }
 
     return 0;
@@ -2859,6 +2858,20 @@ static uint8_t io_read(void *context, uint16_t address)
 
 #endif
 
+        // MZ-1R12
+
+        case 0xf8:
+            mz1r12ptr=0;
+            return 0;
+
+        case 0xf9:
+            b=mz1r12[mz1r12ptr&0x7fff];
+            mz1r12ptr++;
+            if(mz1r12ptr>0x7fff) {
+                mz1r12ptr=0;
+            }
+            return b;
+
          case 0xd8:
             return ~fdc_read_status();
 
@@ -2918,7 +2931,6 @@ static uint8_t io_read(void *context, uint16_t address)
                 }
 
             } 
-
 
             if(qd_status==1) {
                 return 0x2d;
@@ -2992,6 +3004,25 @@ static void io_write(void *context, uint16_t address, uint8_t data)
         return;
 
 #endif
+
+    // MZ-1R12
+
+    case 0xf8:  // MZ-1R12 ptr high 
+        mz1r12ptr=(data<<8)+(mz1r12ptr&0xff);
+        mz1r12ptr&=0x7fff;
+        return;
+
+    case 0xf9:  // MZ-1R12 ptr low
+        mz1r12ptr=data+(mz1r12ptr&0xff00);
+        return;
+
+    case 0xfa:
+        mz1r12[mz1r12ptr&0x7fff]=data;
+        mz1r12ptr++;
+        if(mz1r12ptr>0x7fff) { 
+            mz1r12ptr=0;
+        }
+        return;
 
     // Bank switching
 
@@ -3476,9 +3507,6 @@ int main() {
         cpu_cycles += z80_run(&cpu,1);
         cpu_clocks++;
 
-// DEBUG
-
-
         // // Mode 2 Interrupt (MZ-1500)
 
         // if(exec_reti) { // clear irq on Z80PIO/SIO
@@ -3815,7 +3843,8 @@ int main() {
                         memset(vram,0,0x1000);
                         memset(ioport,0,0x100);
                         memset(memioport,0,0x100);
-                        
+
+                        mz1r12ptr=0;                        
                         vrambank=0;
                         rombank=0;
 

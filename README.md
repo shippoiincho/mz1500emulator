@@ -85,8 +85,6 @@ TF-DOS の動作を確認していますが、DiskBASIC などの起動は未確
 MZ-NEWMON
 http://mzakd.cool.coocan.jp/mz-memories/mz700win.html##6
 
-漢字 ROM は互換 FONT で動作確認していますが、辞書 ROM の動作は未テストです。
-
 コンパイル済みバイナリは `prebuild` ディレクトリ以下にあります。
 中身はどちらも MZ-1500 ですが、1500向けビルドは辞書ROMが有効になっています。
 
