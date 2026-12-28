@@ -3468,6 +3468,9 @@ int main() {
     }
     memioport[2]=8;
 
+    memset(mz1r12,0xaa,0x8000);
+
+
     // cpu.memRead = mem_read;
     // cpu.memWrite = mem_write;
     // cpu.ioRead = io_read;
